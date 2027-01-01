@@ -281,7 +281,8 @@ func makePlan(ctx context.Context, dir string, patterns []string, tags string) (
 		return nil, build.Context{}, fmt.Errorf("read the packages: %w", err)
 	}
 	p, err := plan.Make(ctx, plan.Config{
-		Module: m, Selection: selection, Patterns: patterns, Build: ctxt, Ask: plan.Ask(ctxt, tags),
+		Module: m, Selection: selection, Patterns: patterns, Build: ctxt,
+		Ask: plan.Ask(ctxt, tags), AskTogether: plan.AskTogether(ctxt, tags),
 	})
 	if err != nil {
 		return nil, build.Context{}, fmt.Errorf("plan: %w", err)
