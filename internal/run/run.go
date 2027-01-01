@@ -108,9 +108,16 @@ func Run(ctx context.Context, p *plan.Plan, cfg Config) int {
 func runAll(ctx context.Context, p *plan.Plan, cfg Config) []result {
 	results := make([]result, 0, len(p.Tasks))
 	ended := make(map[*plan.Task]result, len(p.Tasks))
+	checked := checkTogether(ctx, p, cfg)
 	for _, t := range p.Tasks {
 		if blocked := failedBefore(t, ended, p.Tasks); len(blocked) > 0 || ctx.Err() != nil {
 			r := result{task: t, state: skipped, after: blocked}
+			ended[t] = r
+			results = append(results, r)
+			continue
+		}
+		if o, ok := checked[t]; ok {
+			r := result{task: t, output: o.Stdout + o.Stderr}
 			ended[t] = r
 			results = append(results, r)
 			continue
@@ -132,6 +139,30 @@ func runAll(ctx context.Context, p *plan.Plan, cfg Config) []result {
 		results = append(results, r)
 	}
 	return results
+}
+
+// checkTogether checks the tasks of p with one process for each tool, and returns
+// how those ended that are up to date. Only a check can be done so: a task that
+// writes changes what the next one reads.
+func checkTogether(ctx context.Context, p *plan.Plan, cfg Config) map[*plan.Task]deps.Outcome {
+	checked := make(map[*plan.Task]deps.Outcome)
+	if !cfg.Check {
+		return checked
+	}
+	// What is pending is told in the environment, which a batch has one of.
+	tasks := slices.DeleteFunc(slices.Clone(p.Tasks), func(t *plan.Task) bool { return len(t.Pending) > 0 })
+	for _, ofTool := range plan.ByTool(tasks) {
+		maps.Copy(checked, plan.Batch(ctx, cfg.Build, ofTool, plan.TagsFlag(cfg.Tags), environ(cfg, "")...))
+	}
+	return checked
+}
+
+func environ(cfg Config, pending string) []string {
+	check := ""
+	if cfg.Check {
+		check = "1"
+	}
+	return []string{deps.PendingEnv + "=" + pending, "KANNA_CHECK=" + check, deps.DirEnv + "=" + cfg.Dir}
 }
 
 // failedBefore returns the failed tasks t comes after, through any left out
@@ -173,11 +204,7 @@ func runTask(ctx context.Context, t *plan.Task, cfg Config) (string, error) {
 	if pending != "" {
 		defer os.Remove(pending) //nolint:errcheck // a file in the temporary directory
 	}
-	checkValue := ""
-	if cfg.Check {
-		checkValue = "1"
-	}
-	cmd.Env = append(cmd.Env, deps.PendingEnv+"="+pending, "KANNA_CHECK="+checkValue, deps.DirEnv+"="+cfg.Dir)
+	cmd.Env = append(cmd.Env, environ(cfg, pending)...)
 
 	output, err := cmd.CombinedOutput()
 	return string(output), err

@@ -50,6 +50,12 @@ The command and a generator are released apart, so a change to the report that a
 `deps.Protocol`. The way back is `KANNA_PENDING`, naming a file of what later runs write, which `packages.Recheck`
 takes as coming.
 
+Runs that write nothing share one process for each generator, `go tool kanna-<name> -batch`, so that it loads the
+packages they read once: those of `-deps`, and under `-check` the checks too. It reads the runs from its standard input
+and answers with the outcome of each, `deps.Run` and `deps.Outcome` as JSON. `kanna gen` takes only what went through,
+and does any other run again by itself, so what it reports is what that run says alone. A generator built with an
+internal from before `-batch` refuses the flag, and is run once for each line.
+
 ## Translating
 
 Each README has a `README.ja.md` beside it, and the landing page of go-kanna/go-kanna.github.io, `index.html`, has

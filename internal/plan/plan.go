@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/go-kanna/internal/deps"
 	"github.com/go-kanna/internal/diag"
 	"github.com/go-kanna/internal/directive"
 
@@ -75,6 +76,10 @@ type Config struct {
 
 	// Ask tells what a task reads and writes.
 	Ask Asker
+
+	// AskTogether, when set, is tried first with all tasks of a tool. Ask is
+	// then for those it gives no answer to.
+	AskTogether func(ctx context.Context, tasks []*Task) map[*Task]deps.Report
 }
 
 // Make plans a run. Whatever keeps it from starting is in Problems of a Plan
@@ -85,7 +90,7 @@ func Make(ctx context.Context, cfg Config) (*Plan, error) {
 
 	// One that cannot answer may be a producer of any other, so it stops the
 	// plan wherever it is, unlike a line that is merely not selected.
-	failed := askAll(ctx, cfg.Ask, tasks)
+	failed := askAll(ctx, cfg, tasks)
 	tasks = slices.DeleteFunc(tasks, func(t *Task) bool {
 		_, ok := failed[t]
 		return ok

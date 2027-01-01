@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"go/build"
 	"go/token"
+	"maps"
 	"os/exec"
 	"path"
 	"regexp"
@@ -77,16 +78,9 @@ func TagsFlag(tags string) []string {
 // packages with tags, as TagsFlag gives them.
 func Ask(ctxt build.Context, tags string) Asker {
 	return func(ctx context.Context, t *Task) (deps.Report, error) {
-		for _, arg := range t.Args {
-			if arg == "--" {
-				break
-			}
-			name, _, _ := strings.Cut(arg, "=")
-			if name == "-deps" || name == "--deps" {
-				return deps.Report{}, fmt.Errorf("%s: -deps is reserved for kanna gen; remove it from the go:generate line", t.Tool)
-			}
+		if t.reservesDeps() {
+			return deps.Report{}, fmt.Errorf("%s: -deps is reserved for kanna gen; remove it from the go:generate line", t.Tool)
 		}
-
 		cmd := t.At[0].Command(ctx, ctxt, t.Words(append(TagsFlag(tags), "-deps")...))
 		var stderr strings.Builder
 		cmd.Stderr = &stderr
@@ -94,20 +88,51 @@ func Ask(ctxt build.Context, tags string) Asker {
 		if err != nil {
 			return deps.Report{}, whyNot(ctx, ctxt, t, stderr.String(), err)
 		}
-
-		var r deps.Report
-		if err := json.Unmarshal(out, &r); err != nil {
-			return deps.Report{}, fmt.Errorf("%s -deps answered what kanna cannot read: %w", t.Tool, err)
-		}
-		switch {
-		case r.Protocol > deps.Protocol:
-			return deps.Report{}, fmt.Errorf("%s answers -deps in protocol %d, and this kanna reads up to %d; update kanna",
-				t.Tool, r.Protocol, deps.Protocol)
-		case r.Protocol < 1:
-			return deps.Report{}, fmt.Errorf("%s answered -deps with no protocol", t.Tool)
-		}
-		return r, nil
+		return readReport(t.Tool, out)
 	}
+}
+
+// AskTogether asks the generator of tasks, all of one tool, in one process, and
+// returns what it answers. A task left out is for Ask to ask.
+func AskTogether(ctxt build.Context, tags string) func(ctx context.Context, tasks []*Task) map[*Task]deps.Report {
+	return func(ctx context.Context, tasks []*Task) map[*Task]deps.Report {
+		tasks = slices.DeleteFunc(slices.Clone(tasks), (*Task).reservesDeps)
+		reports := make(map[*Task]deps.Report)
+		for t, o := range Batch(ctx, ctxt, tasks, append(TagsFlag(tags), "-deps")) {
+			if r, err := readReport(t.Tool, []byte(o.Stdout)); err == nil {
+				reports[t] = r
+			}
+		}
+		return reports
+	}
+}
+
+func (t *Task) reservesDeps() bool {
+	for _, arg := range t.Args {
+		if arg == "--" {
+			return false
+		}
+		name, _, _ := strings.Cut(arg, "=")
+		if name == "-deps" || name == "--deps" {
+			return true
+		}
+	}
+	return false
+}
+
+func readReport(tool string, out []byte) (deps.Report, error) {
+	var r deps.Report
+	if err := json.Unmarshal(out, &r); err != nil {
+		return deps.Report{}, fmt.Errorf("%s -deps answered what kanna cannot read: %w", tool, err)
+	}
+	switch {
+	case r.Protocol > deps.Protocol:
+		return deps.Report{}, fmt.Errorf("%s answers -deps in protocol %d, and this kanna reads up to %d; update kanna",
+			tool, r.Protocol, deps.Protocol)
+	case r.Protocol < 1:
+		return deps.Report{}, fmt.Errorf("%s answered -deps with no protocol", tool)
+	}
+	return r, nil
 }
 
 // whyNot says why asking t failed, with stderr, what it reported.
@@ -264,19 +289,24 @@ func positionOf(d generate.Directive) token.Position {
 
 // askAll asks every task, some at a time, and returns what is wrong with those
 // it could not ask.
-func askAll(ctx context.Context, ask Asker, tasks []*Task) map[*Task]diag.Diag {
+func askAll(ctx context.Context, cfg Config, tasks []*Task) map[*Task]diag.Diag {
 	var (
 		wg     sync.WaitGroup
 		mu     sync.Mutex
 		slots  = make(chan struct{}, runtime.GOMAXPROCS(0))
 		failed = make(map[*Task]diag.Diag)
 	)
+	answered := askTogether(ctx, cfg, tasks)
 	for _, t := range tasks {
+		if r, ok := answered[t]; ok {
+			t.Report = r
+			continue
+		}
 		wg.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
 
-			r, err := ask(ctx, t)
+			r, err := cfg.Ask(ctx, t)
 			if err != nil {
 				mu.Lock()
 				defer mu.Unlock()
@@ -288,4 +318,25 @@ func askAll(ctx context.Context, ask Asker, tasks []*Task) map[*Task]diag.Diag {
 	}
 	wg.Wait()
 	return failed
+}
+
+func askTogether(ctx context.Context, cfg Config, tasks []*Task) map[*Task]deps.Report {
+	answered := make(map[*Task]deps.Report)
+	if cfg.AskTogether == nil {
+		return answered
+	}
+	var (
+		wg sync.WaitGroup
+		mu sync.Mutex
+	)
+	for _, ofTool := range ByTool(tasks) {
+		wg.Go(func() {
+			reports := cfg.AskTogether(ctx, ofTool)
+			mu.Lock()
+			defer mu.Unlock()
+			maps.Copy(answered, reports)
+		})
+	}
+	wg.Wait()
+	return answered
 }
